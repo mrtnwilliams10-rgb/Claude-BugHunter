@@ -268,15 +268,35 @@ def recon_http_probe(host: str) -> dict | None:
         m = re.search(r"<title[^>]*>([^<]*)</title>", body[:8192], re.I)
         if m:
             title = m.group(1).strip()[:80]
+        server = headers.get("server", "")
+        waf, blocked = _detect_waf_block(code, server, title, body)
         return {
             "url": url,
             "code": code,
-            "server": headers.get("server", ""),
+            "server": server,
             "title": title,
             "powered_by": headers.get("x-powered-by", ""),
             "drupal_cache": headers.get("x-drupal-cache", ""),
+            "waf": waf,            # fronting WAF/CDN, if named by the Server header
+            "blocked": blocked,    # True = we got a challenge/interstitial, not the real app
         }
     return None
+
+
+# Markers for Cloudflare's bot-management interstitial. A 403/503 that is really a
+# challenge page must not be read as live app surface — the recon saw a wall.
+_CF_CHALLENGE_MARKERS = ("attention required", "just a moment", "cf-chl",
+                         "challenge-platform", "cf-browser-verification")
+
+
+def _detect_waf_block(code: int, server: str, title: str, body: str) -> tuple[str, bool]:
+    srv = (server or "").lower()
+    waf = "cloudflare" if "cloudflare" in srv else ""
+    hay = f"{title or ''} {body[:4096] if body else ''}".lower()
+    is_cf = waf == "cloudflare" or "cf-ray" in hay
+    blocked = bool(is_cf and code in (403, 503)
+                   and any(mark in hay for mark in _CF_CHALLENGE_MARKERS))
+    return waf, blocked
 
 
 def configure_proxy_from_args(args: argparse.Namespace) -> None:
@@ -379,15 +399,25 @@ def cmd_recon(args: argparse.Namespace) -> int:
     (out_dir / "live-hosts.json").write_text(json.dumps(live, indent=2), encoding="utf-8")
     say(f"  HTTP-live: {color(str(len(live)), 'bold')} / {len(resolved)}")
 
-    # Step 4 — summary report
+    # Step 4 — SPA find-step: read-only JS/HTML endpoint mining + client-side secret scan.
+    # (The active hunt functions in engine/recon.py are NOT run here — recon stays passive.)
     say()
-    say(color("[4/4] writing recon summary", "cyan"))
+    say(color("[4/5] SPA endpoint mining (JS/HTML find-step)", "cyan"))
+    live_urls = [r["url"] for r in live if r.get("url")]
+    extra_ranked, spa_secrets = recon_spa_find(target, live_urls, log=lambda m: say(f"  {m}"))
+    say(f"  mined {color(str(len(extra_ranked)), 'bold')} endpoint(s), "
+        f"{color(str(len(spa_secrets)), 'bold')} client-side secret(s)")
+
+    # Step 5 — summary report
+    say()
+    say(color("[5/5] writing recon summary", "cyan"))
     summary_path = out_dir / "RECON_SUMMARY.md"
     write_recon_summary(target, subs, resolved, live, summary_path)
     say(f"  {summary_path}")
 
     # recon→hunt handoff contract — see docs/recon-manifest.md
-    manifest = build_manifest(target, subs, resolved, live)
+    manifest = build_manifest(target, subs, resolved, live,
+                              extra_ranked=extra_ranked, secrets=spa_secrets)
     manifest_path = out_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     say(f"  {manifest_path}  {color('(recon→hunt manifest)', 'dim')}")
@@ -443,21 +473,157 @@ PRODUCER = "cbh-recon/2.1.0"
 _P1_HINTS = ("api.", "api-", "graphql", "auth.", "sso.", "login.", "account.",
              "admin.", "internal.", "intranet.", "staging.", "stage.", "dev.",
              "test.", "uat.", "qa.", "gateway.", "gw.", "vpn.", "portal.")
-_KILL_HINTS = ("cdn.", "static.", "assets.", "img.", "images.", "media.", "fonts.")
+# CDN/static hosts keyed on the first DNS label. `cdn` is a prefix match so
+# `cdne`/`cdnl`/`cdn1` don't slip past (the old `startswith("cdn.")` missed them);
+# the rest are exact first-label names.
+_CDN_PREFIXES = ("cdn",)
+_CDN_LABELS = frozenset({"static", "assets", "img", "images", "media", "fonts"})
+# Tracking/analytics plumbing. Method-sensitive (405), but low yield — a pixel that
+# only takes POST is still a pixel, so it must NOT ride the 405→P1 bump and flood P1.
+_TRACKING_LABELS = frozenset({"trk", "pxl", "px", "pixel", "beacon", "stat", "stats"})
+_TRACKING_SUBSTR = ("analytics", "telemetry")
+
+
+def _asset_signals(host: str, rec: dict | None) -> dict:
+    """Read the probe record into the booleans the ranker reasons over. A ranking
+    that ignores the probe (as this one did) can't tell a live API from a WAF wall."""
+    h = host.lower()
+    first = h.split(".", 1)[0]
+    rec = rec or {}
+    code = rec.get("code")
+    server = (rec.get("server") or "").lower()
+    blocked = bool(rec.get("blocked"))
+    return {
+        "host": h,
+        "code": code,
+        "server": server,
+        "blocked": blocked,                                  # WAF/bot interstitial, not real app
+        "websocket": ("websocket" in h or first in ("ws", "wss") or first.startswith("ws-")),
+        "method_sensitive": code == 405,                     # 405 on GET / = method-gated endpoint
+        "server_masked": server == "" and code not in (None, 0) and not blocked,
+        "cdn": first.startswith(_CDN_PREFIXES) or first in _CDN_LABELS,
+        "tracking": first in _TRACKING_LABELS or any(t in h for t in _TRACKING_SUBSTR),
+    }
+
+
+def _rank_asset(host: str, rec: dict | None = None) -> tuple[str, str]:
+    """Priority + rationale from hostname keywords AND probe evidence. Evidence of
+    a real backend (websocket origin, 405 method-gating) outranks a hostname guess;
+    a Cloudflare challenge is annotated — it means recon went blind, not low value."""
+    s = _asset_signals(host, rec)
+    h = s["host"]
+
+    if s["websocket"]:
+        prio, why = "P1", "realtime/websocket origin"
+    elif s["tracking"]:
+        # Low yield even when method-gated — demoted before the 405 bump and the
+        # hostname hints (so account-linked trackers like trk.account don't reach P1).
+        prio, why = "P2", "tracking/analytics plumbing — low yield"
+    elif s["method_sensitive"]:
+        prio, why = "P1", "method-sensitive endpoint (405 on GET) — API/realtime backend"
+    elif any(k in h for k in _P1_HINTS):
+        prio, why = "P1", "high-value surface (api/auth/admin/non-prod)"
+    elif s["cdn"]:
+        prio, why = "KILL", "static/CDN host — low yield"
+    else:
+        prio, why = "P2", "standard web surface"
+
+    notes = []
+    if s["blocked"]:
+        notes.append("cloudflare-challenged — automated recon blind, needs browser pass")
+    if s["server_masked"] and prio != "KILL":
+        notes.append("server header stripped")
+    if notes:
+        why = f"{why}  ·  {'; '.join(notes)}"
+    return prio, why
+
+
+def _evidence_bug_classes(host: str, rec: dict | None) -> list[str]:
+    """Bug classes the probe implies even when the root URL carries no keyword — the
+    homepage-only `classify_url` can't see that a 405/websocket host is an API."""
+    s = _asset_signals(host, rec)
+    classes = set()
+    if s["websocket"]:
+        classes.add("hunt-websocket")
+    if s["method_sensitive"]:
+        classes.add("hunt-api-misconfig")
+    return sorted(classes)
 
 
 def _rank_host(host: str) -> tuple[str, str]:
-    h = host.lower()
-    if any(k in h for k in _P1_HINTS):
-        return "P1", "high-value surface (api/auth/admin/non-prod)"
-    if any(h.startswith(k) for k in _KILL_HINTS):
-        return "KILL", "static/CDN host — low yield"
-    return "P2", "standard web surface"
+    """Back-compat hostname-only entrypoint (no probe record)."""
+    return _rank_asset(host, None)
 
 
-def build_manifest(target: str, subs: set, resolved: dict, live: list) -> dict:
-    """Assemble the recon→hunt manifest. cbh fills assets + ranked_surface; the
-    offensive-osint skill's deeper probes append secrets[] and identity_fabric{}."""
+# Path fragments that make a mined endpoint high-priority (API/auth/admin/file surface).
+_ENDPOINT_P1 = ("/api", "/rest", "/graphql", "/gql", "/internal", "/auth", "/oauth", "/token",
+                "/sso", "/saml", "/login", "/signin", "/register", "/admin", "/upload",
+                "/account", "/user", "/session", "/webhook", "/export", "/import")
+
+
+def _path_priority(url: str) -> str:
+    """Priority for a path-level endpoint mined from JS/HTML (no host probe to lean on)."""
+    path = urllib.parse.urlparse(url).path.lower()
+    if any(h in path for h in _ENDPOINT_P1) or re.search(r"/v\d+/", path):
+        return "P1"
+    return "P2"
+
+
+def _secret_to_manifest(item: dict) -> dict:
+    """Map a spa_recon secret item ({note, evidence, url, ...}) to the manifest secrets[]
+    shape {pattern, severity, category, source} — the value itself is never carried."""
+    note = item.get("note") or ""
+    pattern = note.split(" exposed", 1)[0].strip() or item.get("vuln_class") or "secret"
+    return {"pattern": pattern, "severity": "high",
+            "category": "client-side-secret", "source": item.get("url", "")}
+
+
+def recon_spa_find(target: str, live_urls, log=lambda *_a, **_k: None):
+    """Run spa_recon's read-only find-step (JS/HTML endpoint mining + client-side secret
+    scan) over in-scope live hosts, shaped into (extra_ranked, secrets) for build_manifest.
+    Clone-mode only — the engine modules aren't bundled in the installed package. The active
+    hunt functions (auth_enforcement_sweep, prune_inert_params, katana) are deliberately NOT
+    called here; they belong to the gated hunt phase, not recon. Any failure is swallowed so
+    recon still completes."""
+    if not CLONE_MODE:
+        return [], []
+    try:
+        engine_dir = str(REPO_ROOT / "engine")
+        if engine_dir not in sys.path:
+            sys.path.insert(0, engine_dir)
+        import recon as R
+        from scope import Scope
+    except Exception as e:                       # engine not present / import error
+        log(f"spa-find: engine unavailable ({e}) — skipping")
+        return [], []
+    try:
+        seeds = list(live_urls)
+        scope = Scope(in_scope=[target, "*." + target], seeds=seeds, name=target)
+        items, _oos = R.spa_recon(scope, seeds=seeds, interesting_only=True, log=log)
+    except Exception as e:
+        log(f"spa-find: error ({e}) — skipping")
+        return [], []
+    extra_ranked, secrets = [], []
+    for it in items:
+        if it.get("source") == "secret":
+            secrets.append(_secret_to_manifest(it))
+        else:
+            url = it.get("url", "")
+            extra_ranked.append({
+                "url": url,
+                "host": urllib.parse.urlparse(url).netloc or target,
+                "bug_classes": R.classify_all(it),
+                "priority": _path_priority(url),
+                "rationale": "mined endpoint (SPA JS/HTML find-step)",
+            })
+    return extra_ranked, secrets
+
+
+def build_manifest(target: str, subs: set, resolved: dict, live: list,
+                   extra_ranked: list | None = None, secrets: list | None = None) -> dict:
+    """Assemble the recon→hunt manifest. cbh fills assets + ranked_surface (host-level) and,
+    when the SPA find-step ran, folds its mined endpoints into ranked_surface and its
+    client-side secrets into secrets[]; the offensive-osint skill appends more later."""
     live_by_host = {r["host"]: r for r in live}
     assets = []
     for host in sorted(live_by_host):
@@ -478,12 +644,15 @@ def build_manifest(target: str, subs: set, resolved: dict, live: list) -> dict:
     ranked = []
     for host in sorted(live_by_host):
         r = live_by_host[host]
-        prio, why = _rank_host(host)
-        bug_classes = sorted(classify_url(r["url"])["matches"].keys()) if r.get("url") else []
+        prio, why = _rank_asset(host, r)
+        url_classes = sorted(classify_url(r["url"])["matches"].keys()) if r.get("url") else []
+        bug_classes = sorted(set(url_classes) | set(_evidence_bug_classes(host, r)))
         ranked.append({"url": r.get("url"), "host": host, "bug_classes": bug_classes,
                        "priority": prio, "rationale": why})
+    if extra_ranked:                                   # SPA-mined path-level endpoints
+        ranked.extend(extra_ranked)
     _order = {"P1": 0, "P2": 1, "KILL": 2}
-    ranked.sort(key=lambda x: (_order.get(x["priority"], 9), x["host"]))
+    ranked.sort(key=lambda x: (_order.get(x["priority"], 9), x["host"], x.get("url") or ""))
 
     return {
         "schema_version": "1.0",
@@ -493,9 +662,9 @@ def build_manifest(target: str, subs: set, resolved: dict, live: list) -> dict:
         "counts": {"subdomains": len(subs), "resolved": len(resolved), "live": len(live)},
         "assets": assets,
         "ranked_surface": ranked,
-        # Filled in by the offensive-osint skill's deeper probes (see docs/recon-manifest.md):
-        "secrets": [],            # {pattern, severity, category, source}  ← secret_scan.py
-        "identity_fabric": {},    # {idp, tenant, domains, ...}            ← identity-fabric probes
+        # SPA find-step fills these when it ran; offensive-osint appends more (see docs/recon-manifest.md):
+        "secrets": secrets or [],  # {pattern, severity, category, source}  ← spa_recon / secret_scan.py
+        "identity_fabric": {},     # {idp, tenant, domains, ...}            ← identity-fabric probes
     }
 
 

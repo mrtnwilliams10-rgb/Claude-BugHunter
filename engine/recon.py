@@ -81,6 +81,20 @@ def _testable(item):
         item.get("source") == "form" or bool(item.get("param"))
 
 
+_CF_CHALLENGE = re.compile(
+    r'attention required|just a moment|cf-chl|challenge-platform|cf-browser-verification', re.I)
+
+
+def _seed_blocked(html, headers):
+    """A seed returned no usable content — an empty body, or a Cloudflare bot/WAF
+    challenge page instead of the app. The find-step is blind on it; the caller should
+    report that rather than count sitemap/robots entries as a successful JS mine."""
+    if not html or not html.strip():
+        return True
+    server = ((headers or {}).get("server") or "").lower()
+    return bool("cloudflare" in server and _CF_CHALLENGE.search(html[:4096]))
+
+
 def _mine(text, found_rel, found_abs, base=""):
     # found_rel stores (base, relpath) so each route is later resolved against the
     # document it was mined from — not a single shared seed origin (fixes multi-seed).
@@ -137,6 +151,7 @@ def spa_recon(scope, seeds=None, max_js=20, interesting_only=True, log=print):
     interesting_only filters out marketing/content pages, keeping real attack surface."""
     found_rel, found_abs, forms, js_urls, secrets = set(), set(), [], set(), []
     seed_base = ""
+    blocked_seeds = 0
     for seed in (seeds or scope.seeds):
         if not scope.in_scope_host(seed):
             log(f"recon: seed {seed} not in scope — skip"); continue
@@ -145,6 +160,10 @@ def spa_recon(scope, seeds=None, max_js=20, interesting_only=True, log=print):
         if not seed_base:
             seed_base = base
         log(f"recon: fetched {seed} ({len(html)} bytes, server={hdrs.get('server','?')})")
+        if _seed_blocked(html, hdrs):
+            blocked_seeds += 1
+            log(f"recon: ⚠ {seed} returned no usable content (WAF/bot challenge) — "
+                f"JS find-step blind here; needs a real browser pass")
         for p in ("/robots.txt", "/sitemap.xml"):
             t, _, _ = _get(base + p)
             for a, b in re.findall(r'(?:Allow|Disallow):\s*(\S+)|<loc>([^<]+)</loc>', t):
@@ -162,6 +181,9 @@ def spa_recon(scope, seeds=None, max_js=20, interesting_only=True, log=print):
             forms.append({"action": urljoin(base, act.group(1)) if act else seed,
                           "params": INPUT_NAME.findall(fm)})
 
+    if blocked_seeds:
+        log(f"recon: ⚠ {blocked_seeds}/{len(seeds or scope.seeds)} seed(s) WAF-blocked — "
+            f"find-step saw no app HTML/JS on those; any routes below are sitemap/robots-derived")
     for ju in list(js_urls)[:max_js]:
         js, _, _ = _get(ju)
         if js:
