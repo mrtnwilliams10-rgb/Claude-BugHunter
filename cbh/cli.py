@@ -399,15 +399,25 @@ def cmd_recon(args: argparse.Namespace) -> int:
     (out_dir / "live-hosts.json").write_text(json.dumps(live, indent=2), encoding="utf-8")
     say(f"  HTTP-live: {color(str(len(live)), 'bold')} / {len(resolved)}")
 
-    # Step 4 — summary report
+    # Step 4 — SPA find-step: read-only JS/HTML endpoint mining + client-side secret scan.
+    # (The active hunt functions in engine/recon.py are NOT run here — recon stays passive.)
     say()
-    say(color("[4/4] writing recon summary", "cyan"))
+    say(color("[4/5] SPA endpoint mining (JS/HTML find-step)", "cyan"))
+    live_urls = [r["url"] for r in live if r.get("url")]
+    extra_ranked, spa_secrets = recon_spa_find(target, live_urls, log=lambda m: say(f"  {m}"))
+    say(f"  mined {color(str(len(extra_ranked)), 'bold')} endpoint(s), "
+        f"{color(str(len(spa_secrets)), 'bold')} client-side secret(s)")
+
+    # Step 5 — summary report
+    say()
+    say(color("[5/5] writing recon summary", "cyan"))
     summary_path = out_dir / "RECON_SUMMARY.md"
     write_recon_summary(target, subs, resolved, live, summary_path)
     say(f"  {summary_path}")
 
     # recon→hunt handoff contract — see docs/recon-manifest.md
-    manifest = build_manifest(target, subs, resolved, live)
+    manifest = build_manifest(target, subs, resolved, live,
+                              extra_ranked=extra_ranked, secrets=spa_secrets)
     manifest_path = out_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     say(f"  {manifest_path}  {color('(recon→hunt manifest)', 'dim')}")
@@ -545,9 +555,75 @@ def _rank_host(host: str) -> tuple[str, str]:
     return _rank_asset(host, None)
 
 
-def build_manifest(target: str, subs: set, resolved: dict, live: list) -> dict:
-    """Assemble the recon→hunt manifest. cbh fills assets + ranked_surface; the
-    offensive-osint skill's deeper probes append secrets[] and identity_fabric{}."""
+# Path fragments that make a mined endpoint high-priority (API/auth/admin/file surface).
+_ENDPOINT_P1 = ("/api", "/rest", "/graphql", "/gql", "/internal", "/auth", "/oauth", "/token",
+                "/sso", "/saml", "/login", "/signin", "/register", "/admin", "/upload",
+                "/account", "/user", "/session", "/webhook", "/export", "/import")
+
+
+def _path_priority(url: str) -> str:
+    """Priority for a path-level endpoint mined from JS/HTML (no host probe to lean on)."""
+    path = urllib.parse.urlparse(url).path.lower()
+    if any(h in path for h in _ENDPOINT_P1) or re.search(r"/v\d+/", path):
+        return "P1"
+    return "P2"
+
+
+def _secret_to_manifest(item: dict) -> dict:
+    """Map a spa_recon secret item ({note, evidence, url, ...}) to the manifest secrets[]
+    shape {pattern, severity, category, source} — the value itself is never carried."""
+    note = item.get("note") or ""
+    pattern = note.split(" exposed", 1)[0].strip() or item.get("vuln_class") or "secret"
+    return {"pattern": pattern, "severity": "high",
+            "category": "client-side-secret", "source": item.get("url", "")}
+
+
+def recon_spa_find(target: str, live_urls, log=lambda *_a, **_k: None):
+    """Run spa_recon's read-only find-step (JS/HTML endpoint mining + client-side secret
+    scan) over in-scope live hosts, shaped into (extra_ranked, secrets) for build_manifest.
+    Clone-mode only — the engine modules aren't bundled in the installed package. The active
+    hunt functions (auth_enforcement_sweep, prune_inert_params, katana) are deliberately NOT
+    called here; they belong to the gated hunt phase, not recon. Any failure is swallowed so
+    recon still completes."""
+    if not CLONE_MODE:
+        return [], []
+    try:
+        engine_dir = str(REPO_ROOT / "engine")
+        if engine_dir not in sys.path:
+            sys.path.insert(0, engine_dir)
+        import recon as R
+        from scope import Scope
+    except Exception as e:                       # engine not present / import error
+        log(f"spa-find: engine unavailable ({e}) — skipping")
+        return [], []
+    try:
+        seeds = list(live_urls)
+        scope = Scope(in_scope=[target, "*." + target], seeds=seeds, name=target)
+        items, _oos = R.spa_recon(scope, seeds=seeds, interesting_only=True, log=log)
+    except Exception as e:
+        log(f"spa-find: error ({e}) — skipping")
+        return [], []
+    extra_ranked, secrets = [], []
+    for it in items:
+        if it.get("source") == "secret":
+            secrets.append(_secret_to_manifest(it))
+        else:
+            url = it.get("url", "")
+            extra_ranked.append({
+                "url": url,
+                "host": urllib.parse.urlparse(url).netloc or target,
+                "bug_classes": R.classify_all(it),
+                "priority": _path_priority(url),
+                "rationale": "mined endpoint (SPA JS/HTML find-step)",
+            })
+    return extra_ranked, secrets
+
+
+def build_manifest(target: str, subs: set, resolved: dict, live: list,
+                   extra_ranked: list | None = None, secrets: list | None = None) -> dict:
+    """Assemble the recon→hunt manifest. cbh fills assets + ranked_surface (host-level) and,
+    when the SPA find-step ran, folds its mined endpoints into ranked_surface and its
+    client-side secrets into secrets[]; the offensive-osint skill appends more later."""
     live_by_host = {r["host"]: r for r in live}
     assets = []
     for host in sorted(live_by_host):
@@ -573,8 +649,10 @@ def build_manifest(target: str, subs: set, resolved: dict, live: list) -> dict:
         bug_classes = sorted(set(url_classes) | set(_evidence_bug_classes(host, r)))
         ranked.append({"url": r.get("url"), "host": host, "bug_classes": bug_classes,
                        "priority": prio, "rationale": why})
+    if extra_ranked:                                   # SPA-mined path-level endpoints
+        ranked.extend(extra_ranked)
     _order = {"P1": 0, "P2": 1, "KILL": 2}
-    ranked.sort(key=lambda x: (_order.get(x["priority"], 9), x["host"]))
+    ranked.sort(key=lambda x: (_order.get(x["priority"], 9), x["host"], x.get("url") or ""))
 
     return {
         "schema_version": "1.0",
@@ -584,9 +662,9 @@ def build_manifest(target: str, subs: set, resolved: dict, live: list) -> dict:
         "counts": {"subdomains": len(subs), "resolved": len(resolved), "live": len(live)},
         "assets": assets,
         "ranked_surface": ranked,
-        # Filled in by the offensive-osint skill's deeper probes (see docs/recon-manifest.md):
-        "secrets": [],            # {pattern, severity, category, source}  ← secret_scan.py
-        "identity_fabric": {},    # {idp, tenant, domains, ...}            ← identity-fabric probes
+        # SPA find-step fills these when it ran; offensive-osint appends more (see docs/recon-manifest.md):
+        "secrets": secrets or [],  # {pattern, severity, category, source}  ← spa_recon / secret_scan.py
+        "identity_fabric": {},     # {idp, tenant, domains, ...}            ← identity-fabric probes
     }
 
 
