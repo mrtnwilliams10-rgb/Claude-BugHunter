@@ -18,6 +18,7 @@ heuristic (the agent is reserved for the HUNT phase, where judgment is needed).
 stdlib-only fallback; uses `requests` if available (gzip/redirects handled cleanly).
 """
 import re
+from concurrent.futures import ThreadPoolExecutor
 from shutil import which
 from urllib.parse import urljoin, urlparse
 
@@ -131,6 +132,20 @@ def scan_secrets(text, url):
     return out
 
 
+def _parallel_get(urls, timeout=20, max_workers=8):
+    """Fetch distinct URLs concurrently while preserving input order."""
+    ordered = list(dict.fromkeys(urls))
+    if not ordered:
+        return []
+    workers = min(max_workers, len(ordered))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        fetched = executor.map(
+            lambda url: (url, *_get(url, timeout=timeout)),
+            ordered,
+        )
+        return list(fetched)
+
+
 def spa_recon(scope, seeds=None, max_js=20, interesting_only=True, log=print):
     """Deterministically map the in-scope surface. Returns (surface_items, oos_hosts).
     seeds: explicit seed URLs (e.g. OSINT-discovered live hosts); defaults to scope.seeds.
@@ -162,8 +177,7 @@ def spa_recon(scope, seeds=None, max_js=20, interesting_only=True, log=print):
             forms.append({"action": urljoin(base, act.group(1)) if act else seed,
                           "params": INPUT_NAME.findall(fm)})
 
-    for ju in list(js_urls)[:max_js]:
-        js, _, _ = _get(ju)
+    for ju, js, _, _ in _parallel_get(list(js_urls)[:max_js]):
         if js:
             js_base = f"{urlparse(ju).scheme}://{urlparse(ju).netloc}"
             _mine(js, found_rel, found_abs, js_base)
