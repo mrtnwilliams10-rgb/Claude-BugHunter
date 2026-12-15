@@ -1,8 +1,11 @@
 import threading
 import time
 import unittest
+import os
+import sys
 from unittest.mock import patch
 
+sys.path.insert(0, os.path.dirname(__file__))
 import recon
 
 
