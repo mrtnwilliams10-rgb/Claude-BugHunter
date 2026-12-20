@@ -69,12 +69,16 @@ def _fingerprint(headers, body):
 
 
 def probe(host, timeout=12):
-    """Probe https then http; return target dict or None if dead."""
+    """Probe https then http; return target dict or None if dead.
+
+    Redirects are not followed (no curl -L), matching the PD httpx path in
+    probe_hosts and `cbh recon`: a 3xx already proves the host is live, and
+    following it would send requests to whatever host it points at, in scope or not."""
     with TemporaryDirectory(prefix="cbh-osint-") as scratch:
         for scheme in ("https", "http"):
             url = f"{scheme}://{host}/"
             body_path = Path(scratch) / scheme
-            out = _run(["curl", "-s", "-m", str(timeout), "-L", "-D", "-", "-o", str(body_path), url], timeout + 6)
+            out = _run(["curl", "-s", "-m", str(timeout), "-D", "-", "-o", str(body_path), url], timeout + 6)
             codes = re.findall(r'^HTTP/\S+\s+(\d{3})', out, re.M)
             if not codes:
                 continue

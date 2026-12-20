@@ -24,29 +24,70 @@ from urllib.parse import urljoin, urlparse
 _UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
+_REDIRECT_CODES = (301, 302, 303, 307, 308)
+_MAX_REDIRECTS = 5
+
+
+def _scoped_next_hop(scope, url, location):
+    """Absolute redirect target, or None if it must not be followed.
+
+    Redirects are only followed while every hop stays in scope. An in-scope host
+    that 302s to an SSO provider, a CDN or a parked domain must not make recon send
+    requests there; with no scope to check against, nothing is followed."""
+    if scope is None or not location:
+        return None
+    nxt = urljoin(url, location)
+    return nxt if scope.in_scope_host(nxt) else None
+
+
 try:
     import requests
     _SESS = requests.Session()
     _SESS.headers["User-Agent"] = _UA
 
-    def _get(url, timeout=20):
+    def _get(url, timeout=20, scope=None):
         try:
-            r = _SESS.get(url, timeout=timeout, allow_redirects=True)
-            return r.text, r.url, {k.lower(): v for k, v in r.headers.items()}
+            for _ in range(_MAX_REDIRECTS + 1):
+                r = _SESS.get(url, timeout=timeout, allow_redirects=False)
+                if r.status_code in _REDIRECT_CODES:
+                    nxt = _scoped_next_hop(scope, url, r.headers.get("Location"))
+                    if nxt:
+                        url = nxt
+                        continue
+                return r.text, url, {k.lower(): v for k, v in r.headers.items()}
+            return "", url, {}
         except Exception:
             return "", url, {}
 except ImportError:                          # stdlib fallback
     import gzip
+    import urllib.error
     import urllib.request
 
-    def _get(url, timeout=20):
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None                      # surface the 3xx; _get decides whether to follow
+
+    _OPENER = urllib.request.build_opener(_NoRedirect())
+
+    def _get(url, timeout=20, scope=None):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept-Encoding": "gzip"})
-            r = urllib.request.urlopen(req, timeout=timeout)
-            data = r.read()
-            if r.headers.get("Content-Encoding") == "gzip":
-                data = gzip.decompress(data)
-            return data.decode("utf-8", "replace"), r.geturl(), {k.lower(): v for k, v in r.headers.items()}
+            for _ in range(_MAX_REDIRECTS + 1):
+                req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept-Encoding": "gzip"})
+                try:
+                    r = _OPENER.open(req, timeout=timeout)
+                except urllib.error.HTTPError as e:
+                    if e.code not in _REDIRECT_CODES:
+                        raise                # same as before: error pages yield no body
+                    nxt = _scoped_next_hop(scope, url, e.headers.get("Location"))
+                    if nxt:
+                        url = nxt
+                        continue
+                    r = e
+                data = r.read()
+                if r.headers.get("Content-Encoding") == "gzip":
+                    data = gzip.decompress(data)
+                return data.decode("utf-8", "replace"), url, {k.lower(): v for k, v in r.headers.items()}
+            return "", url, {}
         except Exception:
             return "", url, {}
 
@@ -140,13 +181,13 @@ def spa_recon(scope, seeds=None, max_js=20, interesting_only=True, log=print):
     for seed in (seeds or scope.seeds):
         if not scope.in_scope_host(seed):
             log(f"recon: seed {seed} not in scope — skip"); continue
-        html, final, hdrs = _get(seed)
+        html, final, hdrs = _get(seed, scope=scope)
         base = f"{urlparse(final).scheme}://{urlparse(final).netloc}"
         if not seed_base:
             seed_base = base
         log(f"recon: fetched {seed} ({len(html)} bytes, server={hdrs.get('server','?')})")
         for p in ("/robots.txt", "/sitemap.xml"):
-            t, _, _ = _get(base + p)
+            t, _, _ = _get(base + p, scope=scope)
             for a, b in re.findall(r'(?:Allow|Disallow):\s*(\S+)|<loc>([^<]+)</loc>', t):
                 pp = a or b
                 if pp:
@@ -163,7 +204,7 @@ def spa_recon(scope, seeds=None, max_js=20, interesting_only=True, log=print):
                           "params": INPUT_NAME.findall(fm)})
 
     for ju in list(js_urls)[:max_js]:
-        js, _, _ = _get(ju)
+        js, _, _ = _get(ju, scope=scope)
         if js:
             js_base = f"{urlparse(ju).scheme}://{urlparse(ju).netloc}"
             _mine(js, found_rel, found_abs, js_base)
@@ -374,21 +415,34 @@ def _katana_urls(scope, log, depth=2, timeout=150):
     return urls
 
 
-def _probe(url, timeout=12):
-    """GET url, return (status_code, body). Status-aware (unlike _get)."""
+def _probe(url, timeout=12, scope=None):
+    """GET url, return (status_code, body). Status-aware (unlike _get).
+
+    Redirects are followed only while each hop is in `scope` (see _scoped_next_hop);
+    curl's own -L would follow them to any host."""
     import subprocess
     try:
-        out = subprocess.run(["curl", "-s", "-m", str(timeout), "-L", "-w", "\\n__ST__%{http_code}", url],
-                             capture_output=True, text=True, timeout=timeout + 5).stdout
-        if "__ST__" in out:
-            body, st = out.rsplit("__ST__", 1)
-            return (int(st.strip()) if st.strip().isdigit() else 0), body
-        return 0, out
+        for _ in range(_MAX_REDIRECTS + 1):
+            out = subprocess.run(["curl", "-s", "-m", str(timeout),
+                                  "-w", "\\n__ST__%{http_code} %{redirect_url}", url],
+                                 capture_output=True, text=True, timeout=timeout + 5).stdout
+            if "__ST__" not in out:
+                return 0, out
+            body, tail = out.rsplit("__ST__", 1)
+            st, _, location = tail.strip().partition(" ")
+            code = int(st) if st.isdigit() else 0
+            if code in _REDIRECT_CODES:
+                nxt = _scoped_next_hop(scope, url, location.strip())
+                if nxt:
+                    url = nxt
+                    continue
+            return code, body
+        return 0, ""
     except Exception:
         return 0, ""
 
 
-def prune_inert_params(items, log=print):
+def prune_inert_params(items, log=print, scope=None):
     """Drop param items whose ENDPOINT is dead (>=400) or whose PARAM is inert (no effect on the
     response beyond echoing itself). Deterministic: marker-normalized body-diff vs the no-param
     baseline — removing the marker first neutralizes the canonical/og:url reflection trap. Keeps
@@ -399,7 +453,7 @@ def prune_inert_params(items, log=print):
         base_path = it.get("url", "").split("?", 1)[0]
         param = it.get("param", "")
         if base_path not in base_cache:
-            base_cache[base_path] = _probe(base_path)
+            base_cache[base_path] = _probe(base_path, scope=scope)
         bcode, bbody = base_cache[base_path]
         if bcode == 0:
             kept.append(it)                            # probe FAILED (network/curl) — can't judge; keep, don't prune
@@ -408,7 +462,7 @@ def prune_inert_params(items, log=print):
         if bcode >= 400:
             dead += 1
             continue                                   # genuinely dead endpoint (real HTTP >= 400)
-        tcode, tbody = _probe(f"{base_path}?{param}={marker}")
+        tcode, tbody = _probe(f"{base_path}?{param}={marker}", scope=scope)
         if tcode == 0:
             kept.append(it)                            # param probe failed — keep rather than silently drop
             failed += 1
@@ -456,12 +510,26 @@ def classes_for_openapi(path, method, op, secured):
     return cls[:3]
 
 
+def _urlopen_noredirect(req, timeout):
+    """urlopen that returns a 3xx as-is (raised as HTTPError) instead of following it."""
+    import urllib.request
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    return urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout)
+
+
 def auth_enforcement_sweep(spec, base, log=print, junk="zzz-pentest-nonexistent-00000",
-                           *, allow_intrusive=False):
+                           *, allow_intrusive=False, scope=None):
     """Probe declared-secured operations unauthenticated. By default, probe only GET.
     Report responses that reach the handler or request validation without authentication.
+
+    Redirects are NOT followed: an app that bounces an unauthenticated request to its
+    login page (302 -> 200 login form) IS enforcing auth, and following the redirect
+    would both report it as broken and send the request to wherever it points.
     """
-    import urllib.request
     import urllib.error
     import time
     # A global `security: []` means "no auth for the whole API" — treat as NOT secured
@@ -486,11 +554,13 @@ def auth_enforcement_sweep(spec, base, log=print, junk="zzz-pentest-nonexistent-
                  if pp.get("in") == "query" and pp.get("required")]
             if q:
                 url += ("&" if "?" in url else "?") + "&".join(q)
+            if scope is not None and not scope.in_scope_host(url):
+                continue                      # a spec path like "@other.host/x" re-targets the URL
             data = b"{}" if m in ("post", "put", "patch") else None
             req = urllib.request.Request(url, data=data, method=m.upper(),
                                          headers={"Accept": "application/json", "Content-Type": "application/json"})
             try:
-                code = urllib.request.urlopen(req, timeout=10).status
+                code = _urlopen_noredirect(req, timeout=10).status
             except urllib.error.HTTPError as e:
                 code = e.code
             except Exception:
@@ -521,13 +591,15 @@ def platform_recon(scope, log=print):
     from urllib.parse import urlparse
     items, seen = [], set()
     for seed in scope.seeds:
+        if not scope.in_scope_host(seed):
+            log(f"platform: seed {seed} not in scope — skip"); continue
         u = urlparse(seed if "://" in seed else "https://" + seed)
         base = f"{u.scheme or 'https'}://{u.hostname}"
         if base in seen:
             continue
         seen.add(base)
         for wk in WELLKNOWN:
-            code, body = _probe(base + wk)
+            code, body = _probe(base + wk, scope=scope)
             if code != 200:
                 continue
             b = body.lstrip()
@@ -547,9 +619,15 @@ def platform_recon(scope, log=print):
                     items.append({"url": base + wk, "param": "", "vuln_class": "info-leak", "source": "platform",
                                   "note": "OAuth/OIDC discovery exposed"})
                     for k in ("authorization_endpoint", "token_endpoint", "registration_endpoint"):
-                        if meta.get(k):
-                            items.append({"url": meta[k], "param": "", "vuln_class": "oauth",
-                                          "source": "platform", "note": f"OAuth {k}"})
+                        ep = meta.get(k)
+                        if not isinstance(ep, str) or not ep:
+                            continue
+                        if not scope.in_scope_host(ep):
+                            # Usually a third-party IdP (Okta, Entra, Auth0): not ours to test.
+                            log(f"platform: OAuth {k} {ep} is out of scope — not added")
+                            continue
+                        items.append({"url": ep, "param": "", "vuln_class": "oauth",
+                                      "source": "platform", "note": f"OAuth {k}"})
                 except Exception:
                     pass
             elif "robots" in wk:
@@ -571,11 +649,13 @@ def openapi_recon(scope, log=print, *, allow_intrusive=False):
     import json as _json
     items = []
     for seed in scope.seeds:
+        if not scope.in_scope_host(seed):
+            log(f"openapi: seed {seed} not in scope — skip"); continue
         host = seed.rstrip("/")
         if "://" not in host:
             host = "https://" + host
         for op_path in OPENAPI_PATHS:
-            code, body = _probe(host + op_path)
+            code, body = _probe(host + op_path, scope=scope)
             if code != 200 or not body.lstrip().startswith("{"):
                 continue
             try:
@@ -596,13 +676,16 @@ def openapi_recon(scope, log=print, *, allow_intrusive=False):
                               ("security" not in opn and glob_sec)
                     if not secured:
                         noauth += 1
+                    if not scope.in_scope_host(f"{host}{p}"):
+                        continue
                     for cls in classes_for_openapi(p, m, opn, secured):
                         items.append({"url": f"{host}{p}", "param": "", "method": m.upper(),
                                       "vuln_class": cls, "source": "openapi",
                                       "note": f"{m.upper()} {p} [{'AUTH' if secured else 'NO-AUTH'}]"})
             log(f"openapi: {host}{op_path} -> '{title}', {len(paths)} path(s) "
                 f"({noauth} no-auth op(s)) -> {len(items)} categorized unit(s)")
-            items += auth_enforcement_sweep(spec, host, log, allow_intrusive=allow_intrusive)
+            items += auth_enforcement_sweep(spec, host, log, allow_intrusive=allow_intrusive,
+                                            scope=scope)
             break
     return items
 
@@ -632,7 +715,7 @@ def gather_params(scope, log=print, max_items=80):
             seen.add(key)
             items.append({"url": f"{base}?{p}=FUZZ", "param": p, "method": "GET", "source": src[u]})
     log(f"params: {len(items)} unique (endpoint,param) pair(s) from gau+katana after noise filter")
-    return prune_inert_params(items[:max_items], log)
+    return prune_inert_params(items[:max_items], log, scope=scope)
 
 
 if __name__ == "__main__":

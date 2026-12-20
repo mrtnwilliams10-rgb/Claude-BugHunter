@@ -104,6 +104,18 @@ class PublicToolTests(unittest.TestCase):
         self.assertEqual(out["returned"], 1)
         self.assertEqual(out["reports"][0]["severity"], "high")
 
+    def test_search_severity_accepts_a_bare_string(self):
+        payload = {"data": {"search": {"total_count": 1, "nodes": [{
+            "report": {"title": "SSRF in x", "url": "https://hackerone.com/reports/1"},
+            "team": {"handle": "acme"}, "severity_rating": "High"}]}}}
+        with patch.object(h1.urllib.request, "urlopen", _urlopen_returning(payload)):
+            out = h1.search_disclosed_reports({"query": "ssrf", "severity": "high"})
+        self.assertEqual(out["returned"], 1)
+
+    def test_search_rejects_unknown_severity(self):
+        with self.assertRaises(h1.ToolError):
+            h1.search_disclosed_reports({"query": "ssrf", "severity": ["hgih"]})
+
     def test_search_requires_query_or_program(self):
         with self.assertRaises(h1.ToolError):
             h1.search_disclosed_reports({})

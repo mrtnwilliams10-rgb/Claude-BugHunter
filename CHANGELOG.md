@@ -49,6 +49,21 @@ versioning is loosely [SemVer](https://semver.org/) at the bundle level.
   remain Claude-Code-only. New guide: `docs/multi-harness.md`.
 
 ### Fixed
+- **engine: recon no longer follows redirects off scope.** Page fetches, `.well-known`/OpenAPI
+  probes, param pruning and the OSINT liveness probe followed every redirect (requests default,
+  `curl -L`), so an in-scope host that 302s to an IdP or CDN made recon send requests there.
+  Redirects are now followed only while each hop is in scope (none for the liveness probe).
+- **engine: auth sweep reported login redirects as broken auth.** A secured endpoint that
+  302s to a login page came back as 200 and was flagged "NOT auth-enforced". Redirects are no
+  longer followed in the sweep, and spec paths that retarget the URL to another host are skipped.
+- **engine: OAuth discovery endpoints on third-party hosts reached the surface.** They are now
+  scope-checked, and recon output gets a final scope gate before it reaches the surface/arsenal map.
+- **engine: `_scope_audit` missed userinfo URLs.** `https://in-scope@evil/` was attributed to the
+  in-scope host; URLs are now parsed properly.
+- **engine/memory: refused and ledger-skipped items were recorded as negatives**, so out-of-scope
+  refusals could mark a class "dead" for a stack and skip it on in-scope hosts in later runs.
+- **mcp/hackerone: `severity: "high"` silently returned no reports** (the string was iterated
+  letter by letter), which reads as "no duplicates". A bare string is accepted; unknown values error.
 - `hunt-clickjacking`, `hunt-html-injection`: quoted the `description` — an unquoted `: ` (`Targets:`,
   `surfaces:`) broke strict YAML / Codex. Also genericized lab/harness-specific language in the new
   skills for cross-harness portability.

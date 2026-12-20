@@ -22,7 +22,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from scope import Scope            # noqa: E402
+from scope import Scope, _host_of  # noqa: E402
 from state import Engagement       # noqa: E402
 import agent as A                  # noqa: E402
 import memory                     # noqa: E402  (autopilot ledger; import-isolated)
@@ -45,6 +45,7 @@ CLASS_WEIGHT = {"rce": 100, "sqli": 90, "deserialization": 88, "ssti": 88,
 # OSINT (subdomain/asset enum) is a SEPARATE concern (Claude-OSINT) — not in the engine flow.
 # DEFAULT = recon -> rank -> map (deterministic, ~free): map the surface to the skill arsenal and
 # SHOW it. The operator focuses their effort from there. hunt/validate/report are OPT-IN (--hunt).
+LEDGER_SKIP_NOTE = "skipped via ledger"
 ALL_PHASES = ["recon", "rank", "map", "hunt", "validate", "report"]
 DEFAULT_PHASES = ["recon", "rank", "map"]
 
@@ -84,10 +85,20 @@ class Engine:
         return roe
 
     def _scope_audit(self, f):
-        """Deterministic safety net: which out-of-scope hosts did the agent's PoC touch?"""
+        """Deterministic safety net: which out-of-scope hosts did the agent's PoC touch?
+
+        URLs are parsed, not regex-sliced: `https://in-scope.com@evil.com/` goes to
+        evil.com, and so does `https://in-scope.com:443@evil.com`."""
+        contacted = f.get("hosts_contacted") or []
+        if isinstance(contacted, str):
+            contacted = [contacted]
         blob = " ".join([str(f.get("request", "")), str(f.get("evidence", "")),
-                         " ".join(f.get("hosts_contacted") or [])])
-        hosts = set(re.findall(r'https?://([A-Za-z0-9.\-]+)', blob)) | set(f.get("hosts_contacted") or [])
+                         " ".join(str(h) for h in contacted)])
+        hosts = set()
+        for u in re.findall(r'https?://[^\s"\'<>`]+', blob):
+            h = _host_of(u)
+            hosts.add(h or u)              # unparseable -> keep the raw text so it is flagged
+        hosts |= {str(h) for h in contacted}
         return sorted({h for h in hosts if h and not self.scope.in_scope_host(h)})
 
     # ---------------- osint (deterministic scope expansion) ----------------
@@ -158,7 +169,12 @@ class Engine:
         for it in params:
             for cls in R.classes_for_param(it.get("param", ""), it.get("url", "")):
                 e = dict(it); e["vuln_class"] = cls; expanded.append(e)
-        added = self.eng.add_surface(expanded)
+        # Last gate before anything reaches the surface (and the arsenal map built from it):
+        # every recon source above is meant to scope-filter, this makes sure of it.
+        kept = [e for e in expanded if self.scope.in_scope_host(e.get("url", ""))]
+        if len(kept) != len(expanded):
+            self.eng.log(f"recon: dropped {len(expanded) - len(kept)} out-of-scope work unit(s)")
+        added = self.eng.add_surface(kept)
         if oos:
             self.eng.log(f"recon: {len(oos)} out-of-scope host(s) seen, NOT tested: {', '.join(oos[:8])}")
         self.eng.log(f"recon: {len(api)} api + {len(plat)} platform + {len(endpoints)} endpoint + "
@@ -260,7 +276,8 @@ class Engine:
                                  f"{it.get('vuln_class')}@{it['url']}")
                     if d["carry"]:
                         self.eng.confirm(d["carry"], d["carry"]["verdict"])
-                    self.eng.mark_tested(it, coverage="finding" if d["carry"] else "clean")
+                    self.eng.mark_tested(it, coverage="finding" if d["carry"] else "clean",
+                                         note=f"{LEDGER_SKIP_NOTE}: {d['reason']}")
                     continue
             todo.append(it)
         self.eng.log(f"hunt: testing {len(todo)} item(s), {self.parallel} at a time")
@@ -415,10 +432,25 @@ class Engine:
         self.eng.log(f"report: wrote {len(c)} confirmed finding(s) -> {path}")
         if not self.mock:
             try:
-                memory.record_run(self.scope.name, self._tech(), self.eng.state["tested"], self.eng.state["confirmed"])
+                memory.record_run(self.scope.name, self._tech(), self._hunted_keys(),
+                                  self.eng.state["confirmed"])
             except Exception as e:
                 self.eng.log(f"memory: rollup skipped ({e})")
         return path
+
+    def _hunted_keys(self):
+        """Tested keys that an agent actually hunted. Items refused as out of scope and
+        items skipped via the ledger are in `tested` too, but were never tried: feeding
+        them to the ledger as negatives would let refusals (or the ledger's own skips)
+        mark a class "dead" for this stack and skip it on in-scope hosts next run."""
+        cov = self.eng.state.get("coverage_by_item", {})
+        out = []
+        for k in self.eng.state["tested"]:
+            rec = cov.get(k) or {}
+            if rec.get("verdict") == "out_of_scope" or str(rec.get("note", "")).startswith(LEDGER_SKIP_NOTE):
+                continue
+            out.append(k)
+        return out
 
     def run(self, phases):
         for ph in ALL_PHASES:

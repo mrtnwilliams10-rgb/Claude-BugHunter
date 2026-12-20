@@ -176,7 +176,17 @@ def search_disclosed_reports(args):
     sort = args.get("sort", "relevance")
     sort_str = {"votes": ', sort: {field: "votes", direction: DESC}',
                 "bounty": ', sort: {field: "total_awarded_amount", direction: DESC}'}.get(sort, "")
-    severity = {s.lower() for s in (args.get("severity") or [])}
+    severity = args.get("severity") or []
+    if isinstance(severity, str):
+        # A bare "high" would otherwise be iterated letter by letter, filter out every
+        # report, and read as "no duplicates found".
+        severity = [severity]
+    if not isinstance(severity, list):
+        raise ToolError("severity must be a list such as [\"high\", \"critical\"]")
+    severity = {str(s).strip().lower() for s in severity if str(s).strip()}
+    unknown = severity - set(SEVERITIES)
+    if unknown:
+        raise ToolError(f"unknown severity {sorted(unknown)}; use any of {SEVERITIES}")
     limit = _limit(args)
 
     gql = (f'{{ search(index: CompleteHacktivityReportIndex, query_string: "{_escape(" AND ".join(terms))}", '
